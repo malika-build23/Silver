@@ -22,7 +22,7 @@ afterEach(async () => {
 });
 
 describe('POST /api/extract', () => {
-  it('processes notes through preprocessing + LLM extraction and returns strict task schema', async () => {
+  it('processes multi-task sentence and resolves deadlines relative to meetingDate', async () => {
     const mockClient = {
       models: {
         async generateContent() {
@@ -32,9 +32,18 @@ describe('POST /api/extract', () => {
                 {
                   task: 'Complete frontend',
                   owner: 'Rahul',
-                  deadline_text: 'Friday',
+                  deadline_text: 'by Friday',
                   sentence_id: 0,
-                  original_sentence: 'Rahul will complete the frontend by Friday.',
+                  original_sentence:
+                    'Rahul will complete the frontend by Friday and submit documentation by Monday.',
+                },
+                {
+                  task: 'Submit documentation',
+                  owner: 'Rahul',
+                  deadline_text: 'by Monday',
+                  sentence_id: 0,
+                  original_sentence:
+                    'Rahul will complete the frontend by Friday and submit documentation by Monday.',
                 },
               ],
             }),
@@ -51,7 +60,8 @@ describe('POST /api/extract', () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        notes: '- Rahul will complete the frontend by Friday.',
+        notes:
+          '- Rahul will complete the frontend by Friday and submit documentation by Monday.',
         meetingDate: '2026-12-01',
       }),
     });
@@ -63,14 +73,70 @@ describe('POST /api/extract', () => {
         {
           task: 'Complete frontend',
           owner: 'Rahul',
-          deadline_text: 'Friday',
-          original_sentence: 'Rahul will complete the frontend by Friday.',
+          deadline_text: 'by Friday',
+          deadline: '2026-12-04',
+          deadline_status: 'resolved',
+          needs_review: false,
+          review_reason: null,
+          original_sentence:
+            'Rahul will complete the frontend by Friday and submit documentation by Monday.',
+        },
+        {
+          task: 'Submit documentation',
+          owner: 'Rahul',
+          deadline_text: 'by Monday',
+          deadline: '2026-12-07',
+          deadline_status: 'resolved',
+          needs_review: false,
+          review_reason: null,
+          original_sentence:
+            'Rahul will complete the frontend by Friday and submit documentation by Monday.',
         },
       ],
     });
   });
 
-  it('returns 400 when notes or meetingDate is missing or invalid', async () => {
+  it('handles missing meetingDate by flagging relative deadlines for review', async () => {
+    const mockClient = {
+      models: {
+        async generateContent() {
+          return {
+            text: JSON.stringify({
+              tasks: [
+                {
+                  task: 'Prepare demo',
+                  owner: 'Rahul',
+                  deadline_text: 'tomorrow',
+                  sentence_id: 0,
+                  original_sentence: 'Rahul will prepare demo tomorrow.',
+                },
+              ],
+            }),
+          };
+        },
+      },
+    };
+
+    const baseUrl = await startTestServer({
+      extractor: (params) => extractActionItems({ ...params, client: mockClient }),
+    });
+
+    const response = await fetch(`${baseUrl}/api/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        notes: 'Rahul will prepare demo tomorrow.',
+      }),
+    });
+
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.tasks[0].deadline, null);
+    assert.equal(body.tasks[0].deadline_status, 'ambiguous');
+    assert.equal(body.tasks[0].needs_review, true);
+  });
+
+  it('returns 400 when notes is empty or meetingDate is malformed', async () => {
     const baseUrl = await startTestServer({
       extractor: async () => [],
     });
