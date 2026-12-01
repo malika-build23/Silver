@@ -1,6 +1,8 @@
 const sentenceSegmenter = new Intl.Segmenter('en', { granularity: 'sentence' });
 
 const LEADING_BULLET_REGEX = /^(?:[-*•‣◦]+|\d+[.)])\s+/;
+const TRAILING_ABBREVIATION_REGEX =
+  /(?:^|\s)(?:Dr|Mr|Mrs|Ms|Prof|Sr|Jr|St|Inc|Ltd|vs|etc|approx|est|e\.g|i\.e|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept|Sep|Oct|Nov|Dec)\.$/i;
 
 /**
  * Cleans and segments raw meeting notes into individual sentences while
@@ -32,15 +34,25 @@ export function preprocessNotes(rawNotes) {
       continue;
     }
 
+    const lineSentences = [];
     for (const { segment } of sentenceSegmenter.segment(withoutBullet)) {
       const sentenceText = segment.replace(/\s+/g, ' ').trim();
       if (!sentenceText) {
         continue;
       }
 
+      const previous = lineSentences[lineSentences.length - 1];
+      if (previous && TRAILING_ABBREVIATION_REGEX.test(previous)) {
+        lineSentences[lineSentences.length - 1] = `${previous} ${sentenceText}`;
+      } else {
+        lineSentences.push(sentenceText);
+      }
+    }
+
+    for (const text of lineSentences) {
       sentences.push({
         id: nextId++,
-        text: sentenceText,
+        text,
       });
     }
   }

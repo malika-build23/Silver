@@ -1,6 +1,6 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { AppError } from '../utils/errors.js';
-import { resolveDeadline } from '../utils/dateResolver.js';
+import { mapExtractedTasks } from '../utils/taskMapper.js';
 
 const DEFAULT_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 
@@ -20,12 +20,12 @@ const EXTRACTION_RESPONSE_SCHEMA = {
           owner: {
             type: Type.STRING,
             description:
-              'Person or team responsible for this specific task. Use "Unassigned" if no owner is mentioned.',
+              'Person or team responsible for this task. Use "Unassigned" if no specific owner is mentioned.',
           },
           deadline_text: {
             type: Type.STRING,
             description:
-              'Raw deadline expression for this task (e.g. "by Friday", "next Monday", "in three days"), or "Not specified" if none.',
+              'Raw deadline expression for this task exactly as mentioned (e.g. "by Friday", "in three days", "next Monday", "soon"), or "" if none.',
           },
           sentence_id: {
             type: Type.INTEGER,
@@ -43,38 +43,16 @@ const EXTRACTION_RESPONSE_SCHEMA = {
   required: ['tasks'],
 };
 
-const MISSING_OWNER_VALUES = new Set([
-  '',
-  'unassigned',
-  'none',
-  'null',
-  'n/a',
-  'na',
-  'unknown',
-  'tbd',
-  'someone',
-  'anyone',
-  'everybody',
-  'everyone',
-  'the team',
-  'team',
-]);
-
 /**
- * Normalizes an owner string, defaulting missing/placeholder values to "Unassigned".
+ * Strips optional markdown code fences before parsing JSON.
  *
- * @param {unknown} owner
+ * @param {string} rawText
  * @returns {string}
  */
-function normalizeOwner(owner) {
-  if (typeof owner !== 'string') {
-    return 'Unassigned';
-  }
-  const trimmed = owner.trim();
-  if (MISSING_OWNER_VALUES.has(trimmed.toLowerCase())) {
-    return 'Unassigned';
-  }
-  return trimmed;
+function stripMarkdownJsonFence(rawText) {
+  const trimmed = rawText.trim();
+  const fenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  return fenceMatch ? fenceMatch[1].trim() : trimmed;
 }
 
 /**
@@ -84,23 +62,28 @@ function normalizeOwner(owner) {
  * @param {string | null | undefined} meetingDate
  * @returns {string}
  */
-function buildExtractionPrompt(sentences, meetingDate) {
+export function buildExtractionPrompt(sentences, meetingDate) {
   const formattedSentences = sentences.map((s) => `[${s.id}] ${s.text}`).join('\n');
-  const dateContext = meetingDate ? meetingDate : 'Not provided';
+  const dateContext =
+    typeof meetingDate === 'string' && meetingDate.trim().length > 0
+      ? meetingDate.trim()
+      : 'Not provided';
 
   return [
-    'You are an assistant that extracts actionable tasks from meeting notes.',
+    'You are an assistant that extracts actionable tasks from messy meeting notes.',
     `Meeting date context: ${dateContext}`,
     '',
     'Instructions:',
-    '- Extract only concrete, actionable tasks/to-dos.',
-    '- If one sentence contains multiple tasks, multiple owners, or multiple deadlines, emit a separate task entry for each task, all referencing the same sentence_id and original_sentence.',
-    '- If multiple tasks share a single deadline in the same sentence, apply that shared deadline_text to each of those tasks.',
-    '- Ignore dates that are unrelated to a task deadline (e.g., past meeting dates or historical references).',
-    '- Keep "task" concise and clear.',
-    '- Set "owner" to the responsible person or team. Never invent an owner; if no specific person is stated (e.g. "Someone", "The team", "Anyone"), set "owner" to "Unassigned".',
-    '- Preserve the raw deadline expression in "deadline_text" (e.g. "by Friday", "next Monday", "in three days", "within two weeks", "tomorrow"). Do NOT convert it into a YYYY-MM-DD date.',
-    '- Never invent a deadline; if no deadline is mentioned for a task, set "deadline_text" to "Not specified".',
+    '- Extract only concrete, actionable future tasks/to-dos. Ignore pure status updates about already-completed work, greetings, and general discussion.',
+    '- If a single sentence contains multiple independent tasks (even with different owners or different deadlines), extract EACH task as a separate entry in "tasks", associating each task with its own owner and its own deadline_text, and referencing the same "sentence_id" and exact "original_sentence".',
+    '  Example: "Rahul will complete the frontend by Friday and submit documentation by Monday." ->',
+    '  1) task: "Complete frontend", owner: "Rahul", deadline_text: "by Friday"',
+    '  2) task: "Submit documentation", owner: "Rahul", deadline_text: "by Monday"',
+    '- If multiple tasks share one deadline (e.g. "Rahul will build the UI and Priya will write tests by Friday."), assign that shared deadline_text to each applicable task.',
+    '- If a sentence has multiple owners across different tasks, map each task to its respective owner. If multiple people jointly own one task, list them together (e.g. "Rahul and Priya").',
+    '- Ignore dates that are NOT task deadlines (such as historical event dates, past release dates, or unrelated schedule mentions).',
+    '- Do NOT invent owners or deadlines. If no specific owner is mentioned (e.g. "Someone", "The team", "Anyone"), set "owner" to "Unassigned". Set "deadline_text" to "" if no deadline is mentioned for that task.',
+    '- Preserve the exact raw deadline expression in "deadline_text" (e.g. "tomorrow", "by Friday", "next Monday", "in three days", "within two weeks", "soon", "maybe Friday"). Do NOT convert relative or vague deadlines into YYYY-MM-DD dates.',
     '- Set "sentence_id" to the integer ID in brackets and "original_sentence" to the exact sentence text.',
     '',
     'Numbered sentences:',
@@ -109,24 +92,14 @@ function buildExtractionPrompt(sentences, meetingDate) {
 }
 
 /**
- * Extracts structured action items from preprocessed sentences using Gemini
- * and deterministically resolves deadline expressions relative to meetingDate.
+ * Extracts structured action items from preprocessed sentences using Gemini,
+ * maps them to source sentences, and deterministically resolves deadlines.
  *
  * @param {object} params
  * @param {Array<{ id: number, text: string }>} params.sentences
  * @param {string | null | undefined} [params.meetingDate]
  * @param {object} [params.client] Optional injected GoogleGenAI-compatible client (for testing)
  * @param {string} [params.model] Optional model override
- * @returns {Promise<Array<{
- *   task: string,
- *   owner: string,
- *   deadline_text: string,
- *   deadline: string | null,
- *   deadline_status: 'resolved' | 'not_specified' | 'ambiguous' | 'past',
- *   needs_review: boolean,
- *   review_reason: string | null,
- *   original_sentence: string
- * }>>}
  */
 export async function extractActionItems({ sentences, meetingDate, client, model }) {
   if (!Array.isArray(sentences) || sentences.length === 0) {
@@ -142,7 +115,6 @@ export async function extractActionItems({ sentences, meetingDate, client, model
     aiClient = new GoogleGenAI({ apiKey });
   }
 
-  const sentenceMap = new Map(sentences.map((s) => [s.id, s.text]));
   const prompt = buildExtractionPrompt(sentences, meetingDate);
 
   let response;
@@ -170,34 +142,14 @@ export async function extractActionItems({ sentences, meetingDate, client, model
 
   let parsed;
   try {
-    parsed = JSON.parse(rawText);
+    parsed = JSON.parse(stripMarkdownJsonFence(rawText));
   } catch {
     throw new AppError('LLM service returned invalid JSON.', 502);
   }
 
-  const rawTasks = Array.isArray(parsed?.tasks) ? parsed.tasks : [];
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.tasks)) {
+    throw new AppError('LLM service returned an unexpected response structure.', 502);
+  }
 
-  return rawTasks
-    .filter((item) => item && typeof item.task === 'string' && item.task.trim().length > 0)
-    .map((item) => {
-      const mappedSentence =
-        typeof item.sentence_id === 'number' && sentenceMap.has(item.sentence_id)
-          ? sentenceMap.get(item.sentence_id)
-          : typeof item.original_sentence === 'string'
-            ? item.original_sentence.trim()
-            : '';
-
-      const resolvedDeadline = resolveDeadline(item.deadline_text, meetingDate);
-
-      return {
-        task: item.task.trim(),
-        owner: normalizeOwner(item.owner),
-        deadline_text: resolvedDeadline.deadline_text,
-        deadline: resolvedDeadline.deadline,
-        deadline_status: resolvedDeadline.deadline_status,
-        needs_review: resolvedDeadline.needs_review,
-        review_reason: resolvedDeadline.review_reason,
-        original_sentence: mappedSentence,
-      };
-    });
+  return mapExtractedTasks(parsed.tasks, sentences, meetingDate);
 }

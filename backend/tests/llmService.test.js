@@ -1,7 +1,27 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { extractActionItems } from '../src/services/llmService.js';
+import { buildExtractionPrompt, extractActionItems } from '../src/services/llmService.js';
 import { AppError } from '../src/utils/errors.js';
+
+describe('buildExtractionPrompt', () => {
+  it('includes instructions for multi-task, multi-date, shared deadline, and unrelated dates', () => {
+    const prompt = buildExtractionPrompt(
+      [{ id: 0, text: 'Rahul will complete the frontend by Friday and submit documentation by Monday.' }],
+      '2026-12-01',
+    );
+
+    assert.match(prompt, /Meeting date context: 2026-12-01/);
+    assert.match(prompt, /multiple independent tasks/i);
+    assert.match(prompt, /share one deadline/i);
+    assert.match(prompt, /Ignore dates that are NOT task deadlines/i);
+    assert.match(prompt, /Do NOT invent owners or deadlines/i);
+  });
+
+  it('renders "Not provided" when meetingDate is missing', () => {
+    const prompt = buildExtractionPrompt([{ id: 0, text: 'Send report.' }], undefined);
+    assert.match(prompt, /Meeting date context: Not provided/);
+  });
+});
 
 describe('extractActionItems', () => {
   it('resolves multiple tasks and multiple dates in one sentence while preserving original_sentence', async () => {
@@ -49,8 +69,8 @@ describe('extractActionItems', () => {
       {
         task: 'Complete frontend',
         owner: 'Rahul',
-        deadline_text: 'by Friday',
         deadline: '2026-12-04',
+        deadline_text: 'by Friday',
         deadline_status: 'resolved',
         needs_review: false,
         review_reason: null,
@@ -60,8 +80,8 @@ describe('extractActionItems', () => {
       {
         task: 'Submit documentation',
         owner: 'Rahul',
-        deadline_text: 'by Monday',
         deadline: '2026-12-07',
+        deadline_text: 'by Monday',
         deadline_status: 'resolved',
         needs_review: false,
         review_reason: null,
@@ -71,7 +91,78 @@ describe('extractActionItems', () => {
     ]);
   });
 
-  it('handles multiple owners, shared deadlines, missing info, and unrelated dates', async () => {
+  it('parses fenced JSON, normalizes missing deadlines to "Not specified", and handles missing owners', async () => {
+    const sentences = [
+      {
+        id: 0,
+        text: 'Alice will prepare the slides tomorrow and someone should clean up the staging DB.',
+      },
+    ];
+
+    const mockClient = {
+      models: {
+        async generateContent() {
+          return {
+            text: [
+              '```json',
+              JSON.stringify({
+                tasks: [
+                  {
+                    task: 'Prepare the slides',
+                    owner: 'Alice',
+                    deadline_text: 'tomorrow',
+                    sentence_id: 0,
+                    original_sentence: 'ignored',
+                  },
+                  {
+                    task: 'Clean up the staging DB',
+                    owner: '',
+                    deadline_text: 'none',
+                    sentence_id: 0,
+                    original_sentence: 'ignored',
+                  },
+                ],
+              }),
+              '```',
+            ].join('\n'),
+          };
+        },
+      },
+    };
+
+    const result = await extractActionItems({
+      sentences,
+      meetingDate: '2026-12-01',
+      client: mockClient,
+    });
+
+    assert.deepEqual(result, [
+      {
+        task: 'Prepare the slides',
+        owner: 'Alice',
+        deadline: '2026-12-02',
+        deadline_text: 'tomorrow',
+        deadline_status: 'resolved',
+        needs_review: false,
+        review_reason: null,
+        original_sentence:
+          'Alice will prepare the slides tomorrow and someone should clean up the staging DB.',
+      },
+      {
+        task: 'Clean up the staging DB',
+        owner: 'Unassigned',
+        deadline: 'Not specified',
+        deadline_text: '',
+        deadline_status: 'not_specified',
+        needs_review: false,
+        review_reason: null,
+        original_sentence:
+          'Alice will prepare the slides tomorrow and someone should clean up the staging DB.',
+      },
+    ]);
+  });
+
+  it('handles multiple owners, shared deadlines, unrelated dates, past deadlines, and ambiguous deadlines', async () => {
     const sentences = [
       {
         id: 0,
@@ -84,6 +175,10 @@ describe('extractActionItems', () => {
       {
         id: 2,
         text: 'Send client update ASAP.',
+      },
+      {
+        id: 3,
+        text: 'DevOps should have rotated keys yesterday.',
       },
     ];
 
@@ -121,6 +216,13 @@ describe('extractActionItems', () => {
                   sentence_id: 2,
                   original_sentence: sentences[2].text,
                 },
+                {
+                  task: 'Rotate keys',
+                  owner: 'DevOps',
+                  deadline_text: 'yesterday',
+                  sentence_id: 3,
+                  original_sentence: sentences[3].text,
+                },
               ],
             }),
           };
@@ -134,20 +236,60 @@ describe('extractActionItems', () => {
       client: mockClient,
     });
 
+    assert.equal(result.length, 5);
     assert.equal(result[0].owner, 'Rahul');
     assert.equal(result[0].deadline, '2026-12-15');
     assert.equal(result[1].owner, 'Priya');
     assert.equal(result[1].deadline, '2026-12-15');
 
     assert.equal(result[2].owner, 'Unassigned');
-    assert.equal(result[2].deadline_text, 'Not specified');
     assert.equal(result[2].deadline, 'Not specified');
+    assert.equal(result[2].deadline_status, 'not_specified');
     assert.equal(result[2].needs_review, false);
 
     assert.equal(result[3].owner, 'Unassigned');
-    assert.equal(result[3].deadline, null);
+    assert.equal(result[3].deadline, 'Needs review');
     assert.equal(result[3].deadline_status, 'ambiguous');
     assert.equal(result[3].needs_review, true);
+
+    assert.equal(result[4].owner, 'DevOps');
+    assert.equal(result[4].deadline, '2026-11-30');
+    assert.equal(result[4].deadline_status, 'past');
+    assert.equal(result[4].needs_review, true);
+  });
+
+  it('flags relative deadlines without falling back to system date when meetingDate is missing', async () => {
+    const sentences = [{ id: 0, text: 'Submit invoice in three days.' }];
+    const mockClient = {
+      models: {
+        async generateContent() {
+          return {
+            text: JSON.stringify({
+              tasks: [
+                {
+                  task: 'Submit invoice',
+                  owner: '',
+                  deadline_text: 'in three days',
+                  sentence_id: 0,
+                  original_sentence: sentences[0].text,
+                },
+              ],
+            }),
+          };
+        },
+      },
+    };
+
+    const result = await extractActionItems({
+      sentences,
+      meetingDate: '',
+      client: mockClient,
+    });
+
+    assert.equal(result[0].owner, 'Unassigned');
+    assert.equal(result[0].deadline, 'Needs review');
+    assert.equal(result[0].deadline_status, 'missing_reference');
+    assert.equal(result[0].needs_review, true);
   });
 
   it('returns empty array without calling LLM when sentences are empty', async () => {
@@ -178,8 +320,8 @@ describe('extractActionItems', () => {
     }
   });
 
-  it('throws 502 AppError when LLM returns invalid JSON', async () => {
-    const mockClient = {
+  it('throws 502 AppError when LLM returns invalid JSON or missing tasks array', async () => {
+    const badJsonClient = {
       models: {
         async generateContent() {
           return { text: 'not-valid-json' };
@@ -192,7 +334,25 @@ describe('extractActionItems', () => {
         extractActionItems({
           sentences: [{ id: 0, text: 'Do something.' }],
           meetingDate: '2026-12-01',
-          client: mockClient,
+          client: badJsonClient,
+        }),
+      (err) => err instanceof AppError && err.statusCode === 502,
+    );
+
+    const badShapeClient = {
+      models: {
+        async generateContent() {
+          return { text: JSON.stringify({ items: [] }) };
+        },
+      },
+    };
+
+    await assert.rejects(
+      () =>
+        extractActionItems({
+          sentences: [{ id: 0, text: 'Do something.' }],
+          meetingDate: '2026-12-01',
+          client: badShapeClient,
         }),
       (err) => err instanceof AppError && err.statusCode === 502,
     );

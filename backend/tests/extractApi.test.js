@@ -22,7 +22,7 @@ afterEach(async () => {
 });
 
 describe('POST /api/extract', () => {
-  it('processes multi-task sentence and resolves deadlines relative to meetingDate', async () => {
+  it('processes multi-task sentence through preprocessing + LLM extraction + deterministic date resolution', async () => {
     const mockClient = {
       models: {
         async generateContent() {
@@ -60,8 +60,7 @@ describe('POST /api/extract', () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        notes:
-          '- Rahul will complete the frontend by Friday and submit documentation by Monday.',
+        notes: '- Rahul will complete the frontend by Friday and submit documentation by Monday.',
         meetingDate: '2026-12-01',
       }),
     });
@@ -73,8 +72,8 @@ describe('POST /api/extract', () => {
         {
           task: 'Complete frontend',
           owner: 'Rahul',
-          deadline_text: 'by Friday',
           deadline: '2026-12-04',
+          deadline_text: 'by Friday',
           deadline_status: 'resolved',
           needs_review: false,
           review_reason: null,
@@ -84,8 +83,8 @@ describe('POST /api/extract', () => {
         {
           task: 'Submit documentation',
           owner: 'Rahul',
-          deadline_text: 'by Monday',
           deadline: '2026-12-07',
+          deadline_text: 'by Monday',
           deadline_status: 'resolved',
           needs_review: false,
           review_reason: null,
@@ -96,7 +95,7 @@ describe('POST /api/extract', () => {
     });
   });
 
-  it('handles missing meetingDate by flagging relative deadlines for review', async () => {
+  it('handles missing meetingDate by flagging relative deadlines for review without inventing dates', async () => {
     const mockClient = {
       models: {
         async generateContent() {
@@ -131,12 +130,93 @@ describe('POST /api/extract', () => {
 
     assert.equal(response.status, 200);
     const body = await response.json();
-    assert.equal(body.tasks[0].deadline, null);
-    assert.equal(body.tasks[0].deadline_status, 'ambiguous');
+    assert.equal(body.tasks[0].deadline, 'Needs review');
+    assert.equal(body.tasks[0].deadline_status, 'missing_reference');
     assert.equal(body.tasks[0].needs_review, true);
   });
 
-  it('returns 400 when notes is empty or meetingDate is malformed', async () => {
+  it('normalizes natural-language meetingDate and handles shared, missing, past, and ambiguous deadlines', async () => {
+    const mockClient = {
+      models: {
+        async generateContent() {
+          return {
+            text: JSON.stringify({
+              tasks: [
+                {
+                  task: 'Build UI',
+                  owner: 'Rahul',
+                  deadline_text: 'in three days',
+                  sentence_id: 0,
+                  original_sentence: '',
+                },
+                {
+                  task: 'Write tests',
+                  owner: 'Priya',
+                  deadline_text: 'in three days',
+                  sentence_id: 0,
+                  original_sentence: '',
+                },
+                {
+                  task: 'Review security checklist',
+                  owner: '',
+                  deadline_text: '',
+                  sentence_id: 1,
+                  original_sentence: '',
+                },
+                {
+                  task: 'Schedule pen test',
+                  owner: 'Security',
+                  deadline_text: 'maybe Friday',
+                  sentence_id: 2,
+                  original_sentence: '',
+                },
+                {
+                  task: 'Close expired ticket',
+                  owner: 'Ops',
+                  deadline_text: 'Nov 20',
+                  sentence_id: 3,
+                  original_sentence: '',
+                },
+              ],
+            }),
+          };
+        },
+      },
+    };
+
+    const baseUrl = await startTestServer({
+      extractor: (params) => extractActionItems({ ...params, client: mockClient }),
+    });
+
+    const response = await fetch(`${baseUrl}/api/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        notes: [
+          'Rahul will build UI and Priya will write tests in three days.',
+          'Review security checklist.',
+          'Security will schedule pen test maybe Friday.',
+          'Ops should have closed the expired ticket by Nov 20.',
+        ].join('\n'),
+        meetingDate: 'December 1, 2026',
+      }),
+    });
+
+    assert.equal(response.status, 200);
+    const { tasks } = await response.json();
+    assert.equal(tasks.length, 5);
+    assert.equal(tasks[0].deadline, '2026-12-04');
+    assert.equal(tasks[1].deadline, '2026-12-04');
+    assert.equal(tasks[2].owner, 'Unassigned');
+    assert.equal(tasks[2].deadline, 'Not specified');
+    assert.equal(tasks[3].deadline, 'Needs review');
+    assert.equal(tasks[3].needs_review, true);
+    assert.equal(tasks[4].deadline, '2026-11-20');
+    assert.equal(tasks[4].deadline_status, 'past');
+    assert.equal(tasks[4].needs_review, true);
+  });
+
+  it('returns 400 when notes, malformed meetingDate, or payload format is invalid', async () => {
     const baseUrl = await startTestServer({
       extractor: async () => [],
     });
@@ -154,6 +234,34 @@ describe('POST /api/extract', () => {
       body: JSON.stringify({ notes: 'Ship release.', meetingDate: 'not-a-date' }),
     });
     assert.equal(invalidDate.status, 400);
+
+    const impossibleCalendarDate = await fetch(`${baseUrl}/api/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ notes: 'Ship release.', meetingDate: '2026-02-30' }),
+    });
+    assert.equal(impossibleCalendarDate.status, 400);
+
+    const nonStringDate = await fetch(`${baseUrl}/api/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ notes: 'Ship release.', meetingDate: 20261201 }),
+    });
+    assert.equal(nonStringDate.status, 400);
+
+    const arrayBody = await fetch(`${baseUrl}/api/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(['not', 'an', 'object']),
+    });
+    assert.equal(arrayBody.status, 400);
+
+    const malformedJson = await fetch(`${baseUrl}/api/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{bad json',
+    });
+    assert.equal(malformedJson.status, 400);
   });
 
   it('extracts all 6 tasks from the Section 8 validation notes with accurate owners and dates', async () => {

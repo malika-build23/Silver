@@ -34,6 +34,16 @@ describe('preprocessNotes', () => {
     ]);
   });
 
+  it('does not split sentences on common abbreviations or month names', () => {
+    const raw = 'Check e.g. logs by Jan. 5. Email Dr. Patel tomorrow.';
+    const { sentences } = preprocessNotes(raw);
+
+    assert.deepEqual(sentences, [
+      { id: 0, text: 'Check e.g. logs by Jan. 5.' },
+      { id: 1, text: 'Email Dr. Patel tomorrow.' },
+    ]);
+  });
+
   it('returns empty results for empty or non-string input', () => {
     assert.deepEqual(preprocessNotes(''), { sentences: [], cleanedNotes: '' });
     assert.deepEqual(preprocessNotes('   \n\t  '), { sentences: [], cleanedNotes: '' });
