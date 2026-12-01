@@ -156,6 +156,104 @@ describe('POST /api/extract', () => {
     assert.equal(invalidDate.status, 400);
   });
 
+  it('extracts all 6 tasks from the Section 8 validation notes with accurate owners and dates', async () => {
+    const notes =
+      'Rahul will complete the landing page by Friday. Priya should submit the report tomorrow. The team must finalize the database schema by December 10. Amit will submit the UI design by December 5 and complete testing by December 12. Someone should update the documentation by Monday.';
+
+    const mockClient = {
+      models: {
+        async generateContent() {
+          return {
+            text: JSON.stringify({
+              tasks: [
+                {
+                  task: 'Complete landing page',
+                  owner: 'Rahul',
+                  deadline_text: 'by Friday',
+                  sentence_id: 0,
+                  original_sentence: 'Rahul will complete the landing page by Friday.',
+                },
+                {
+                  task: 'Submit report',
+                  owner: 'Priya',
+                  deadline_text: 'tomorrow',
+                  sentence_id: 1,
+                  original_sentence: 'Priya should submit the report tomorrow.',
+                },
+                {
+                  task: 'Finalize database schema',
+                  owner: 'The team',
+                  deadline_text: 'by December 10',
+                  sentence_id: 2,
+                  original_sentence: 'The team must finalize the database schema by December 10.',
+                },
+                {
+                  task: 'Submit UI design',
+                  owner: 'Amit',
+                  deadline_text: 'by December 5',
+                  sentence_id: 3,
+                  original_sentence:
+                    'Amit will submit the UI design by December 5 and complete testing by December 12.',
+                },
+                {
+                  task: 'Complete testing',
+                  owner: 'Amit',
+                  deadline_text: 'by December 12',
+                  sentence_id: 3,
+                  original_sentence:
+                    'Amit will submit the UI design by December 5 and complete testing by December 12.',
+                },
+                {
+                  task: 'Update documentation',
+                  owner: 'Someone',
+                  deadline_text: 'by Monday',
+                  sentence_id: 4,
+                  original_sentence: 'Someone should update the documentation by Monday.',
+                },
+              ],
+            }),
+          };
+        },
+      },
+    };
+
+    const baseUrl = await startTestServer({
+      extractor: (params) => extractActionItems({ ...params, client: mockClient }),
+    });
+
+    const response = await fetch(`${baseUrl}/api/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        notes,
+        meetingDate: '2026-12-01',
+      }),
+    });
+
+    assert.equal(response.status, 200);
+    const { tasks } = await response.json();
+    assert.equal(tasks.length, 6);
+    assert.deepEqual(
+      tasks.map((t) => ({ task: t.task, owner: t.owner, deadline: t.deadline })),
+      [
+        { task: 'Complete landing page', owner: 'Rahul', deadline: '2026-12-04' },
+        { task: 'Submit report', owner: 'Priya', deadline: '2026-12-02' },
+        { task: 'Finalize database schema', owner: 'Unassigned', deadline: '2026-12-10' },
+        { task: 'Submit UI design', owner: 'Amit', deadline: '2026-12-05' },
+        { task: 'Complete testing', owner: 'Amit', deadline: '2026-12-12' },
+        { task: 'Update documentation', owner: 'Unassigned', deadline: '2026-12-07' },
+      ],
+    );
+    assert.equal(
+      tasks[3].original_sentence,
+      'Amit will submit the UI design by December 5 and complete testing by December 12.',
+    );
+    assert.equal(
+      tasks[4].original_sentence,
+      'Amit will submit the UI design by December 5 and complete testing by December 12.',
+    );
+  });
+
   it('returns 404 for unknown routes and 200 for /health', async () => {
     const baseUrl = await startTestServer({
       extractor: async () => [],

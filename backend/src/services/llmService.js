@@ -52,6 +52,12 @@ const MISSING_OWNER_VALUES = new Set([
   'na',
   'unknown',
   'tbd',
+  'someone',
+  'anyone',
+  'everybody',
+  'everyone',
+  'the team',
+  'team',
 ]);
 
 /**
@@ -92,7 +98,7 @@ function buildExtractionPrompt(sentences, meetingDate) {
     '- If multiple tasks share a single deadline in the same sentence, apply that shared deadline_text to each of those tasks.',
     '- Ignore dates that are unrelated to a task deadline (e.g., past meeting dates or historical references).',
     '- Keep "task" concise and clear.',
-    '- Set "owner" to the responsible person or team. Never invent an owner; if no owner is stated, set "owner" to "Unassigned".',
+    '- Set "owner" to the responsible person or team. Never invent an owner; if no specific person is stated (e.g. "Someone", "The team", "Anyone"), set "owner" to "Unassigned".',
     '- Preserve the raw deadline expression in "deadline_text" (e.g. "by Friday", "next Monday", "in three days", "within two weeks", "tomorrow"). Do NOT convert it into a YYYY-MM-DD date.',
     '- Never invent a deadline; if no deadline is mentioned for a task, set "deadline_text" to "Not specified".',
     '- Set "sentence_id" to the integer ID in brackets and "original_sentence" to the exact sentence text.',
