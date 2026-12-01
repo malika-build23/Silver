@@ -1,0 +1,105 @@
+import { describe, it, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { createApp } from '../src/app.js';
+import { extractActionItems } from '../src/services/llmService.js';
+
+let server;
+
+async function startTestServer(options) {
+  const app = createApp(options);
+  await new Promise((resolve) => {
+    server = app.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = server.address();
+  return `http://127.0.0.1:${port}`;
+}
+
+afterEach(async () => {
+  if (server) {
+    await new Promise((resolve) => server.close(resolve));
+    server = undefined;
+  }
+});
+
+describe('POST /api/extract', () => {
+  it('processes notes through preprocessing + LLM extraction and returns strict task schema', async () => {
+    const mockClient = {
+      models: {
+        async generateContent() {
+          return {
+            text: JSON.stringify({
+              tasks: [
+                {
+                  task: 'Complete frontend',
+                  owner: 'Rahul',
+                  deadline_text: 'Friday',
+                  sentence_id: 0,
+                  original_sentence: 'Rahul will complete the frontend by Friday.',
+                },
+              ],
+            }),
+          };
+        },
+      },
+    };
+
+    const baseUrl = await startTestServer({
+      extractor: (params) => extractActionItems({ ...params, client: mockClient }),
+    });
+
+    const response = await fetch(`${baseUrl}/api/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        notes: '- Rahul will complete the frontend by Friday.',
+        meetingDate: '2026-12-01',
+      }),
+    });
+
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.deepEqual(body, {
+      tasks: [
+        {
+          task: 'Complete frontend',
+          owner: 'Rahul',
+          deadline_text: 'Friday',
+          original_sentence: 'Rahul will complete the frontend by Friday.',
+        },
+      ],
+    });
+  });
+
+  it('returns 400 when notes or meetingDate is missing or invalid', async () => {
+    const baseUrl = await startTestServer({
+      extractor: async () => [],
+    });
+
+    const missingNotes = await fetch(`${baseUrl}/api/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ notes: '   ', meetingDate: '2026-12-01' }),
+    });
+    assert.equal(missingNotes.status, 400);
+
+    const invalidDate = await fetch(`${baseUrl}/api/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ notes: 'Ship release.', meetingDate: 'not-a-date' }),
+    });
+    assert.equal(invalidDate.status, 400);
+  });
+
+  it('returns 404 for unknown routes and 200 for /health', async () => {
+    const baseUrl = await startTestServer({
+      extractor: async () => [],
+    });
+
+    const health = await fetch(`${baseUrl}/health`);
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), { status: 'ok' });
+
+    const unknown = await fetch(`${baseUrl}/api/unknown`);
+    assert.equal(unknown.status, 404);
+  });
+});
