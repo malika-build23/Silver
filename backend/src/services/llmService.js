@@ -108,11 +108,14 @@ export async function extractActionItems({ sentences, meetingDate, client, model
 
   let aiClient = client;
   if (!aiClient) {
-    const apiKey = process.env.GEMINI_API_KEY;
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
     if (!apiKey) {
       throw new AppError('GEMINI_API_KEY is not configured.', 500);
     }
-    aiClient = new GoogleGenAI({ apiKey });
+    aiClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: process.env.GEMINI_API_VERSION || 'v1beta',
+    });
   }
 
   const prompt = buildExtractionPrompt(sentences, meetingDate);
